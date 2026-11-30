@@ -553,6 +553,8 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    # Request-local lower bound per live query row for GLM loop2 replay.
+    loop_replay_floor: torch.Tensor | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)

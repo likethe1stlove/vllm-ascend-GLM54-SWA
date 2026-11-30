@@ -49,3 +49,21 @@ The allocator reserves ordinary paged storage for the local bank, even
 though attention reads only a window. These choices affect latency and KV
 capacity. The experiment targets operator profiling. Output quality and
 production GLM-5.4 throughput require the trained model and its serving implementation.
+
+### Comparing loop window cache policies
+
+Keep the checkpoint and deployment arguments above fixed. Use the architecture
+override and cache switches below to compare the three policies.
+
+| Architecture in `--hf-overrides` | Additional arguments | Loop2 KV |
+| --- | --- | --- |
+| `Glm54LoopProfileForCausalLM` | `--enable-prefix-caching` | Original full-length allocation and 128-token reads. |
+| `Glm54LoopWindowForCausalLM` | `--enable-prefix-caching --no-swa-bounded-replay` | Sliding pages, with the retained window participating in prefix lookup. |
+| `Glm54LoopWindowForCausalLM` | `--enable-prefix-caching --swa-bounded-replay` | Private sliding pages rebuilt from the last 128 tokens of an eligible prefix hit. |
+
+The window architecture requires the hybrid KV cache manager. Active chunks
+can occupy more than 128 slots until their attention reads finish. In the replay
+case, global KV and indexer pages remain shareable. The first replay row has
+one local key and the 128th has a full window. Deeper local representations can
+differ from continuous prefill. Compare identical continuations and report
+prefix-hit TTFT separately from cold-prefill and decode measurements.

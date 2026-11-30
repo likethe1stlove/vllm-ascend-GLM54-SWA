@@ -13,15 +13,20 @@ from vllm.sequence import IntermediateTensors
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
+from vllm_ascend.models.glm54_loop_cache import PROFILE_WINDOW, WINDOW_SUFFIX
 
 # Seven complete IndexShare groups in the middle of the 78-layer checkpoint.
 LOOP_START = 26
 LOOP_END = LOOP_START + 28
-PROFILE_WINDOW = 128
 
 
-def _window_indices(positions, offsets):
+def _window_indices(positions, offsets, replay_floor=None):
     starts = (positions - offsets.numel() + 1).clamp_min(0)
+    if replay_floor is not None:
+        # Eager TP/DP may pad model inputs beyond the live attention rows.
+        # Only the live prefix of these indices is passed to SFA.
+        live = replay_floor.shape[0]
+        starts[:live] = torch.maximum(starts[:live], replay_floor)
     indices = starts[:, None] + offsets
     return indices.masked_fill(indices > positions[:, None], -1).to(torch.int32).unsqueeze(1)
 
@@ -118,7 +123,7 @@ class Glm54LoopProfileForCausalLM(AscendGlmMoeDsaForCausalLM):
             # A distinct registry entry lets the scheduler own and reclaim local
             # KV pages, including when the batch changes or a request is preempted.
             local_layer = copy(global_layer)
-            local_layer.layer_name = global_layer.layer_name + ".loop_window"
+            local_layer.layer_name = global_layer.layer_name + WINDOW_SUFFIX
             vllm_config.compilation_config.static_forward_context[local_layer.layer_name] = local_layer
             self.replay_caches.append(local_layer)
         if self.model.layers[LOOP_END].self_attn.mla_attn.mla_attn.impl.skip_topk:
@@ -127,6 +132,9 @@ class Glm54LoopProfileForCausalLM(AscendGlmMoeDsaForCausalLM):
         # GLM-5.3 has no trained loop gates. Zero logits give a half-step per token.
         self.register_buffer("gate_weights", torch.zeros(2, hf.hidden_size, dtype=config.dtype), persistent=False)
         self.register_buffer("window_offsets", torch.arange(PROFILE_WINDOW), persistent=False)
+
+    def _local_window_indices(self, positions):
+        return _window_indices(positions, self.window_offsets)
 
     def _replay(self, idx, layer, positions, hidden, residual, window_indices):
         wrapper = layer.self_attn.mla_attn
@@ -163,7 +171,7 @@ class Glm54LoopProfileForCausalLM(AscendGlmMoeDsaForCausalLM):
         for idx in range(LOOP_START):
             hidden, residual = layers[idx](positions, hidden, residual)
 
-        window_indices = _window_indices(positions, self.window_offsets)
+        window_indices = self._local_window_indices(positions)
         for iteration in range(2):
             block_input = hidden + residual
             for idx in range(LOOP_START, LOOP_END):
@@ -183,3 +191,18 @@ class Glm54LoopProfileForCausalLM(AscendGlmMoeDsaForCausalLM):
             return self.model.norm(hidden)
         hidden, _ = self.model.norm(hidden, residual)
         return hidden
+
+
+class Glm54LoopWindowForCausalLM(Glm54LoopProfileForCausalLM):
+    """Profile the same decoder with scheduler-managed loop2 windows."""
+
+    def get_model_state_cls(self):
+        from vllm_ascend.models.glm54_loop_state import Glm54LoopWindowState
+
+        return Glm54LoopWindowState
+
+    def _local_window_indices(self, positions):
+        metadata = get_forward_context().attn_metadata
+        local = metadata[self.replay_caches[0].layer_name] if metadata else None
+        floor = local.loop_replay_floor if local is not None else None
+        return _window_indices(positions, self.window_offsets, floor)

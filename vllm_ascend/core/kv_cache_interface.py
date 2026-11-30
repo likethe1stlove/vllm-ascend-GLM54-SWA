@@ -73,11 +73,8 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     return {name: value} if name in inspect.signature(owner).parameters else {}
 
 
-# The architectures bounded replay was written for. Upstream wires the feature
-# into ``vllm/models/deepseek_v41/`` alone -- the DeepSeek-V4 tree never reads
-# the switch -- so the architecture name is the honest test for "this model may
-# replay". Both of this project's spellings for the target are listed: missing
-# the one a checkpoint declares is a switch that can never be turned on.
+# Only architectures that both publish bounded window specs and protect the
+# shared history during replay can use the scheduler switch.
 #
 # The DSpark draft is deliberately left out. Its SWA cache is a different class
 # (``DeepseekV41DSparkSWACache``) that does not carry the field, so a draft
@@ -86,6 +83,7 @@ BOUNDED_REPLAY_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",  # this repository's registry key
         "DeepseekV41ForConditionalGeneration",  # the VL spelling
+        "Glm54LoopWindowForCausalLM",
     }
 )
 
@@ -105,16 +103,8 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
     cannot rewind a prefix hit at all, are decided in ``platform.py`` before any
     layer exists: they turn the switch itself off, so this reads the result.
 
-    It reads that switch and nothing else, deliberately: a V4.1 model that does
-    not turn it off in its cache config replays.
-
-    There is no capability guard beside them. Keeping a replayed window off the
-    blocks below ``replay_start`` -- whose KV the sliding-window group does not
-    hold, those positions having been retired to the null block -- is the
-    operator's job now: band mode reads ``ori_topk_length`` as the per-token
-    visible length and floors the window's left edge with it. See
-    ``build_replay_swa_visible_lens`` in ``attention/dsa_v41.py`` for the read
-    side and ``npu_sparse_flash_mla``'s band path for the clamp.
+    Each model clamps local attention at replay_start. DeepSeek uses per-row
+    band lengths; the GLM loop profile generates explicit local SFA indices.
     """
     if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
         # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4

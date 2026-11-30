@@ -83,6 +83,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
+    resolve_bounded_replay,
     supports_component_major_mla_pd,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -93,6 +94,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
+)
+from vllm_ascend.models.glm54_loop_cache import (
+    WINDOW_SUFFIX,
+    full_history_allocation,
+    loop_window_spec,
+    uses_loop_window_pages,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
@@ -192,6 +199,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     mamba_specs: dict[str, MambaSpec] = {}
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    window_pages = uses_loop_window_pages(vllm_config.model_config)
     for layer_name, attn_module in attn_layers.items():
         if getattr(attn_module, "kv_sharing_target_layer_name", None):
             continue
@@ -237,6 +245,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
+        if window_pages and layer_name.endswith(WINDOW_SUFFIX):
+            spec = loop_window_spec(spec, resolve_bounded_replay(vllm_config, vllm_config.cache_config))
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
@@ -1546,6 +1556,13 @@ def allocate_kv_cache_main(
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
+    window_aliases = {}
+    if uses_loop_window_pages(vllm_config.model_config):
+        # The scheduler and attention builders still see both logical groups.
+        if kernel_block_sizes[0] != kernel_block_sizes[1]:
+            raise ValueError("GLM loop banks require the same SFA kernel page size.")
+        kv_cache_config, window_aliases = full_history_allocation(kv_cache_config)
+        kernel_block_sizes = kernel_block_sizes[:1]
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
     shared_layers = {
         layer_name: target_layer
@@ -1573,7 +1590,7 @@ def allocate_kv_cache_main(
                 if isinstance(raw_cache, torch.Tensor):
                     raw_tensors[layer_name] = prepare_view(raw_cache, group.kv_cache_spec, attn_layers[layer_name])
 
-    return _reshape_kv_cache_v2(
+    caches = _reshape_kv_cache_v2(
         attn_groups=attn_groups,
         kv_cache_raw_tensors=raw_tensors,
         cache_dtype=vllm_config.cache_config.cache_dtype,
@@ -1581,6 +1598,9 @@ def allocate_kv_cache_main(
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
     )
+    for name, source in window_aliases.items():
+        caches[name] = caches[source]
+    return caches
 
 
 def _reshape_mamba_kv_cache(

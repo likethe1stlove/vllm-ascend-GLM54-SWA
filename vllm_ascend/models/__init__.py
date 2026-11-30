@@ -98,6 +98,9 @@ def register_model():
     ModelRegistry.register_model(
         "Glm54LoopProfileForCausalLM", "vllm_ascend.models.glm54_loop:Glm54LoopProfileForCausalLM"
     )
+    ModelRegistry.register_model(
+        "Glm54LoopWindowForCausalLM", "vllm_ascend.models.glm54_loop:Glm54LoopWindowForCausalLM"
+    )
     # Ascend Qwen3.5-VL: NPU-side image preprocessing (resize/patchify +
     # fused rescale/normalize); overwrites the upstream architecture mapping,
     # same pattern as AscendDeepseekV4ForConditionalGeneration (see PR #15457).

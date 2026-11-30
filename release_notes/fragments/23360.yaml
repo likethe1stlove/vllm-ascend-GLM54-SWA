@@ -4,4 +4,7 @@ entries:
     text: >-
       Profile two passes over 28 shared decoder layers with GLM-5.3 weights
       on Atlas 850E by selecting Glm54LoopProfileForCausalLM in
-      --hf-overrides and enabling eager execution.
+      --hf-overrides and enabling eager execution. Select
+      Glm54LoopWindowForCausalLM to profile paged loop windows. With prefix
+      caching and --swa-bounded-replay, eligible hits rebuild the last 128
+      tokens of local KV. Use --no-swa-bounded-replay for exact window hits.
